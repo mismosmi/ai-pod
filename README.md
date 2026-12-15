@@ -1,6 +1,6 @@
 # ai-pod
 
-[Read the docs](https://ai-pod.apps.farbenmeer.de)
+[Read the docs](https://mismosmi.github.io/ai-pod/)
 
 **Claude Code, OpenCode & Codex inside isolated containers — safe, persistent, and project-aware.**
 
