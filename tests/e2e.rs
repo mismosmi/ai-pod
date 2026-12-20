@@ -1443,11 +1443,11 @@ test -z "${AI_POD_CODEX_PLAYWRIGHT_CONFIG+x}"
         false,
     );
     run(
-        r#"cd "$HOME" && sha256sum -c .config-checksums && printf old-version > .ai-pod-version"#,
+        r#"cd "$HOME" && sha256sum -c .config-checksums && printf '{"enabledPlugins":{"pod-only@m":true}}' > .claude/settings.json && printf old-version > .ai-pod-version"#,
         false,
     );
     run(
-        r#"grep -q '^name: ai-pod$' "$HOME/.claude/skills/ai-pod/SKILL.md" && test "$(cat "$HOME/.codex/auth.json")" = auth"#,
+        r#"grep -q '^name: ai-pod$' "$HOME/.claude/skills/ai-pod/SKILL.md" && test "$(cat "$HOME/.codex/auth.json")" = auth && grep -q '"pod-only@m": true' "$HOME/.claude/settings.json" && grep -q notify_user "$HOME/.claude/settings.json""#,
         false,
     );
     let prefix = workspace::container_prefix(ws.path());
