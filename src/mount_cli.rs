@@ -53,12 +53,16 @@ impl MountScope {
     fn save(&self, config: &AppConfig, mounts: Vec<MountSpec>) -> Result<()> {
         match self {
             MountScope::Global => {
+                // Check before re-loading: a malformed file would otherwise
+                // print the loader's "ignoring malformed" warning a second time.
+                crate::config::ensure_replaceable::<GlobalConfig>(&GlobalConfig::path(config))?;
                 let mut gc = GlobalConfig::load(config);
                 gc.mounts = mounts;
                 gc.save(config)
             }
             MountScope::Workspace(ws) => {
                 let path = Self::project_state_path(config, ws);
+                crate::config::ensure_replaceable::<ProjectState>(&path)?;
                 let mut state = ProjectState::load(&path);
                 state.mounts = mounts;
                 state.save(&path)
@@ -67,17 +71,18 @@ impl MountScope {
     }
 }
 
-/// Reject Workspace Mount targets on or under the workspace bind (which also
-/// covers masked directories): they would shadow the user's own checkout.
+/// Reject Workspace Mount targets on, under (which also covers masked
+/// directories) or above a workspace bind: see
+/// [`crate::workspace::overlapping_workspace_bind`].
 fn validate_workspace_target(workspace: &Path, target: &str) -> Result<()> {
-    for root in crate::workspace::workspace_mount_targets(workspace) {
-        if Path::new(target).starts_with(&root) {
-            anyhow::bail!(
-                "Container target {} is inside the workspace mount {}; pick a path outside it",
-                target,
-                root.display()
-            );
-        }
+    let roots = crate::workspace::workspace_mount_targets(workspace);
+    if let Some(root) = crate::workspace::overlapping_workspace_bind(&roots, Path::new(target)) {
+        anyhow::bail!(
+            "Container target {} overlaps the workspace mount {} (on, inside or a parent \
+             of it); pick a path outside it",
+            target,
+            root.display()
+        );
     }
     Ok(())
 }
@@ -476,7 +481,7 @@ pub fn run_add(
     spec_str: &str,
     writable: bool,
     assume_yes: bool,
-) -> Result<()> {
+) -> Result<bool> {
     run_add_with_confirm(
         config,
         scope,
@@ -489,6 +494,7 @@ pub fn run_add(
 
 /// Core of [`run_add`], with the risky-mount confirmation injected so tests can
 /// drive the decision without touching `dialoguer` (which would block on a TTY).
+/// Returns whether the stored mounts changed.
 fn run_add_with_confirm(
     config: &AppConfig,
     scope: &MountScope,
@@ -496,7 +502,7 @@ fn run_add_with_confirm(
     writable: bool,
     assume_yes: bool,
     confirm: impl FnOnce(&MountSpec, &str) -> bool,
-) -> Result<()> {
+) -> Result<bool> {
     let spec = parse_spec(spec_str, writable, &config.home_dir)?;
     let target = crate::container::resolve_container_target(&spec, &config.home_dir)?;
     if let MountScope::Workspace(ws) = scope {
@@ -532,7 +538,7 @@ fn run_add_with_confirm(
             );
         }
         println!("{} {}", "Already mounted:".yellow(), spec.host);
-        return Ok(());
+        return Ok(false);
     }
 
     // Only collisions within the same scope are rejected. A Workspace Mount
@@ -546,7 +552,8 @@ fn run_add_with_confirm(
             Ok(t) => t,
             Err(_) => continue,
         };
-        if existing_target == target {
+        // Compared as paths so `/data` and `/data/` count as the same target.
+        if Path::new(&existing_target) == Path::new(&target) {
             anyhow::bail!(
                 "Container target {} is already used by mount {}; pick a different \
                  container path with `ai-pod mount add{} {}:<other-path>`.",
@@ -571,10 +578,11 @@ fn run_add_with_confirm(
     );
 
     warn_if_unreadable(&spec);
-    Ok(())
+    Ok(true)
 }
 
-pub fn run_remove(config: &AppConfig, scope: &MountScope, host: &str) -> Result<()> {
+/// Returns whether the stored mounts changed.
+pub fn run_remove(config: &AppConfig, scope: &MountScope, host: &str) -> Result<bool> {
     let normalized = normalize_host(host, &config.home_dir);
     let mut mounts = scope.load(config);
     let before = mounts.len();
@@ -586,7 +594,7 @@ pub fn run_remove(config: &AppConfig, scope: &MountScope, host: &str) -> Result<
             normalized,
             scope.label()
         );
-        return Ok(());
+        return Ok(false);
     }
     scope.save(config, mounts)?;
     println!(
@@ -595,7 +603,7 @@ pub fn run_remove(config: &AppConfig, scope: &MountScope, host: &str) -> Result<
         normalized,
         scope.label()
     );
-    Ok(())
+    Ok(true)
 }
 
 /// List mounts for each given scope, one labeled section per scope.
@@ -1299,10 +1307,48 @@ mod tests {
         let spec = "~/data:/home/someone/project/vendor";
         let err = run_add(&config, &scope, spec, false, true).unwrap_err();
         assert!(
-            err.to_string().contains("inside the workspace"),
+            err.to_string().contains("overlaps the workspace"),
             "got: {err}"
         );
         assert!(scope.load(&config).is_empty());
+    }
+
+    #[test]
+    fn workspace_add_rejects_target_on_parent_of_workspace() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let scope = MountScope::Workspace(PathBuf::from("/home/someone/project"));
+        let err = run_add(&config, &scope, "~/data:/home/someone", false, true).unwrap_err();
+        assert!(
+            err.to_string().contains("overlaps the workspace"),
+            "got: {err}"
+        );
+        assert!(scope.load(&config).is_empty());
+    }
+
+    #[test]
+    fn add_rejects_colliding_target_differing_by_trailing_slash() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b")).unwrap();
+        let scope = ws_scope(dir.path());
+        run_add(&config, &scope, "~/a:/shared", false, true).unwrap();
+        let err = run_add(&config, &scope, "~/b:/shared/", false, true).unwrap_err();
+        assert!(err.to_string().contains("already used"), "got: {err}");
+    }
+
+    #[test]
+    fn add_and_remove_report_whether_anything_changed() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        let scope = ws_scope(dir.path());
+        assert!(run_add(&config, &scope, "~/a:/a", false, true).unwrap());
+        assert!(!run_add(&config, &scope, "~/a:/a", false, true).unwrap());
+        assert!(run_remove(&config, &scope, "~/a").unwrap());
+        assert!(!run_remove(&config, &scope, "~/a").unwrap());
     }
 
     #[test]

@@ -116,6 +116,18 @@ pub fn workspace_mount_targets(workspace: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The workspace bind a user mount target collides with: the target is on,
+/// inside, or a parent of it. A parent would cover sibling directories of the
+/// workspace; inside or on it would shadow the user's checkout.
+pub fn overlapping_workspace_bind<'a>(
+    workspace_roots: &'a [PathBuf],
+    target: &Path,
+) -> Option<&'a PathBuf> {
+    workspace_roots
+        .iter()
+        .find(|root| target.starts_with(root) || root.starts_with(target))
+}
+
 /// `(host, container)` pairs for the workspace bind mounts.
 fn workspace_binds(workspace: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut roots = vec![workspace.to_path_buf()];

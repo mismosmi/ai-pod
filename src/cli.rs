@@ -302,7 +302,8 @@ pub enum MountAction {
         /// Only list this workspace's mounts
         #[arg(long)]
         workspace: bool,
-        /// Workspace path (default: cwd)
+        /// Workspace path (default: cwd). Unlike add/remove, does not
+        /// require --workspace.
         #[arg(long)]
         workdir: Option<PathBuf>,
     },

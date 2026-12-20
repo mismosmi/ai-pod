@@ -99,7 +99,7 @@ ai-pod --workdir /path/to/project
 | `mask list [--workdir PATH]` | List masked directories for the workspace |
 | `mask remove <dir> [--workdir PATH]` | Stop masking `<dir>` and delete its shadow volume |
 | `mount add <host[:container]> [--writable] [-y] [--workspace [--workdir PATH]]` | Bind-mount a host path into every container, or with `--workspace` only this workspace's |
-| `mount list [--workspace] [--workdir PATH]` | List global mounts and this workspace's mounts |
+| `mount list [--workspace] [--workdir PATH]` | List global mounts and this (or `--workdir`'s) workspace's mounts |
 | `mount remove <host> [--workspace [--workdir PATH]]` | Remove a global (or, with `--workspace`, workspace) mount |
 | `egress [status\|proxy\|image\|off] [--workdir PATH]` | Filter the agent's network traffic through an HTTP proxy |
 | `serve` | Start the shared MCP server manually (normally auto-started) |
@@ -234,16 +234,29 @@ ai-pod mount add ~/.m2 --workspace --writable      # Maven cache, this project o
 ai-pod mount add ~/datasets/sales:/data --workspace
 ai-pod mount add ~/shared/protos:/protos --workspace --workdir ~/src/api
 ai-pod mount list                                  # global + this workspace
+ai-pod mount list --workdir ~/src/api              # global + that workspace
+ai-pod mount list --workspace                      # this workspace only
 ai-pod mount remove ~/.m2 --workspace
 ```
+
+The workspace is the directory you launch `ai-pod` from (or `--workdir`), not
+the Git repository root: a mount added from `~/src/app/backend` does not apply
+when launching from `~/src/app`. For `mount add`/`remove`, `--workdir`
+requires `--workspace`; `mount list` accepts it on its own.
 
 If a workspace mount and a global mount use the same container path, the
 workspace mount wins and the global one is skipped for that workspace (a
 note is printed at launch). Two mounts of the same scope cannot share a
-container path. Workspace mounts may not target the workspace itself (or
-anything inside it). Each Git worktree has its own workspace mounts, like
+container path (`/data` and `/data/` count as the same). Workspace mounts
+may not target the workspace itself, anything inside it, or any parent of
+it (that would expose sibling directories). Each Git worktree has its own workspace mounts, like
 masks. `ai-pod clean` removes workspace mounts along with the rest of the
-workspace's state. Changes apply to the next container launch.
+workspace's state. Changes apply to the next container launch; `mount add`
+and `mount remove` print a note when affected containers are running.
+
+Risky paths (credentials such as `~/.ssh`, system paths, ai-pod's own state)
+ask for confirmation at `mount add` (skip with `-y`). Mounts written into the
+config files by hand are re-validated at launch but not confirmed again.
 
 Mount configuration lives only on the host, never in the repository, so a
 cloned repo cannot choose which host paths are exposed to the agent.
