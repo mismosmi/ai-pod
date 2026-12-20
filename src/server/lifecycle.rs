@@ -53,14 +53,20 @@ pub struct ProjectState {
 }
 
 impl ProjectState {
+    /// Returns default if missing or malformed (with a stderr warning in the
+    /// malformed case). [`Self::save`] refuses to overwrite a malformed file.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_else(|e| {
+            eprintln!("warning: ignoring malformed {}: {}", path.display(), e);
+            Self::default()
+        })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        crate::config::ensure_replaceable::<Self>(path)?;
         let json = serde_json::to_string_pretty(self)?;
         // Atomic write via temp file with restrictive permissions (owner read/write only)
         let tmp = path.with_extension("tmp");
@@ -692,6 +698,29 @@ mod tests {
         );
         assert_eq!(quits.load(std::sync::atomic::Ordering::SeqCst), 0);
         task.abort();
+    }
+
+    #[test]
+    fn project_state_save_refuses_to_overwrite_malformed_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let mut state = ProjectState::load(&path);
+        state.add_allowed("make");
+        let err = state.save(&path).unwrap_err();
+        assert!(err.to_string().contains("malformed"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn project_state_save_overwrites_valid_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.json");
+        ProjectState::default().save(&path).unwrap();
+        let mut state = ProjectState::load(&path);
+        state.add_allowed("make");
+        state.save(&path).unwrap();
+        assert!(ProjectState::load(&path).is_allowed("make"));
     }
 
     #[test]

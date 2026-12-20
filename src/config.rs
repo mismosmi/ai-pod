@@ -30,6 +30,26 @@ pub struct MountSpec {
     pub writable: bool,
 }
 
+/// Refuse to replace a config/state file that exists but does not parse as
+/// `T`. Loaders fall back to defaults on a parse error (so a corrupt file never
+/// blocks a launch), which means a load-modify-save cycle would otherwise
+/// silently wipe every field in the file.
+pub(crate) fn ensure_replaceable<T: serde::de::DeserializeOwned>(path: &Path) -> Result<()> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("Failed to read {}", path.display())),
+    };
+    if let Err(e) = serde_json::from_str::<T>(&raw) {
+        anyhow::bail!(
+            "Refusing to overwrite malformed {}: {}. Fix or delete the file, then retry.",
+            path.display(),
+            e
+        );
+    }
+    Ok(())
+}
+
 /// Global ai-pod configuration shared across all workspaces. Persists to
 /// `~/.ai-pod/config.json` with 0o600 permissions.
 #[derive(Serialize, Deserialize, Default, Clone, Debug)]
@@ -67,6 +87,7 @@ impl GlobalConfig {
 
     pub fn save(&self, config: &AppConfig) -> Result<()> {
         let path = Self::path(config);
+        ensure_replaceable::<Self>(&path)?;
         let json = serde_json::to_string_pretty(self)?;
         let tmp = path.with_extension("tmp");
         let mut file = OpenOptions::new()
@@ -253,6 +274,18 @@ mod tests {
             config_dir,
             home_dir: home,
         }
+    }
+
+    #[test]
+    fn global_config_save_refuses_to_overwrite_malformed_file() {
+        let dir = TempDir::new().unwrap();
+        let config = temp_config(&dir);
+        std::fs::create_dir_all(&config.config_dir).unwrap();
+        let path = GlobalConfig::path(&config);
+        std::fs::write(&path, "[1, 2").unwrap();
+        let err = GlobalConfig::load(&config).save(&config).unwrap_err();
+        assert!(err.to_string().contains("malformed"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "[1, 2");
     }
 
     #[test]
