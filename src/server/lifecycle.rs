@@ -50,6 +50,11 @@ pub struct ProjectState {
     /// unfiltered network access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<crate::egress::EgressConfig>,
+    /// Workspace Mounts: host bind mounts applied only to this workspace's
+    /// containers (`ai-pod mount add --workspace`). Global Mounts live in
+    /// `~/.ai-pod/config.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<crate::config::MountSpec>,
 }
 
 impl ProjectState {
@@ -744,6 +749,7 @@ mod tests {
             allowed_services: vec![],
             allowed_rebuilds: vec![],
             egress: None,
+            mounts: vec![],
         };
         state.save(&path).unwrap();
         let perms = std::fs::metadata(&path).unwrap().permissions();
@@ -781,6 +787,7 @@ mod tests {
             allowed_services: vec![],
             allowed_rebuilds: vec![],
             egress: None,
+            mounts: vec![],
         };
         state.save(&path).unwrap();
         let loaded = ProjectState::load(&path);

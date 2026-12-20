@@ -2,10 +2,10 @@
 
 use super::agent_config::opencode_config_content;
 use super::home::{HomeVolume, MAIN_BOOTSTRAP, execute_main_container, image_command, image_user};
-use super::mounts::{GlobalMounts, build_mount_args, mask_mount_args};
+use super::mounts::{GlobalMounts, build_mount_args, mask_mount_args, resolve_container_target};
 use super::{checked_status, containers_for_prefix};
 use crate::config::AppConfig;
-use crate::config::GlobalConfig;
+use crate::config::{GlobalConfig, MountSpec};
 use crate::runtime::ContainerRuntime;
 use crate::server::lifecycle::ProjectState;
 use crate::workspace::{
@@ -29,9 +29,58 @@ fn load_project_state(config: &AppConfig, workspace: &Path) -> ProjectState {
     ProjectState::load(&config.project_state_file(&hash))
 }
 
-fn load_global_mounts(config: &AppConfig, container_home: &str) -> GlobalMounts {
-    let global = GlobalConfig::load(config);
-    build_mount_args(&config.home_dir, Path::new(container_home), &global.mounts)
+/// Global Mounts plus this workspace's Workspace Mounts.
+///
+/// Precedence: when a Workspace Mount and a Global Mount resolve to the same
+/// container target, the Workspace Mount wins (the more specific scope) and
+/// the Global Mount is skipped with a warning. Workspace Mounts whose target
+/// falls inside the workspace bind are skipped too (hand-edited state).
+fn load_mounts(config: &AppConfig, workspace: &Path, container_home: &str) -> GlobalMounts {
+    let global = GlobalConfig::load(config).mounts;
+    let ws = load_project_state(config, workspace).mounts;
+    let merged = merge_mounts(&config.home_dir, workspace, global, ws);
+    build_mount_args(&config.home_dir, Path::new(container_home), &merged)
+}
+
+fn merge_mounts(
+    home_dir: &Path,
+    workspace: &Path,
+    global: Vec<MountSpec>,
+    workspace_mounts: Vec<MountSpec>,
+) -> Vec<MountSpec> {
+    let ws_roots = crate::workspace::workspace_mount_targets(workspace);
+    let mut ws_targets = Vec::new();
+    let mut merged = Vec::with_capacity(global.len() + workspace_mounts.len());
+    for m in workspace_mounts {
+        if let Ok(t) = resolve_container_target(&m, home_dir) {
+            if ws_roots.iter().any(|r| Path::new(&t).starts_with(r)) {
+                eprintln!(
+                    "{} workspace mount {} targets {} inside the workspace; skipping",
+                    "warning:".yellow().bold(),
+                    m.host,
+                    t
+                );
+                continue;
+            }
+            ws_targets.push(t);
+        }
+        merged.push(m);
+    }
+    for m in global {
+        if let Ok(t) = resolve_container_target(&m, home_dir)
+            && ws_targets.contains(&t)
+        {
+            eprintln!(
+                "{} global mount {} → {} overridden by a workspace mount",
+                "note:".yellow().bold(),
+                m.host,
+                t
+            );
+            continue;
+        }
+        merged.push(m);
+    }
+    merged
 }
 
 pub fn launch_container(
@@ -77,7 +126,7 @@ pub fn launch_container(
     }
     .save(config, &session_id)?;
 
-    let mounts = load_global_mounts(config, home);
+    let mounts = load_mounts(config, workspace, home);
     let home_volume = HomeVolume::new(&volume_name, image, &user, &mounts);
     home_volume.ensure_exists(rt)?;
 
@@ -215,7 +264,7 @@ pub fn run_in_container(
 
     let user = image_user(rt, config, image)?;
     let home = &user.home;
-    let mounts = load_global_mounts(config, home);
+    let mounts = load_mounts(config, workspace, home);
     let home_volume = HomeVolume::new(&volume_name, image, &user, &mounts);
     home_volume.ensure_exists(rt)?;
 
@@ -370,4 +419,54 @@ fn session_network(
     }
     .save(config, session_id)?;
     Ok(session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(host: &str, container: &str) -> MountSpec {
+        MountSpec {
+            host: host.into(),
+            container: Some(container.into()),
+            writable: false,
+        }
+    }
+
+    #[test]
+    fn merge_mounts_workspace_overrides_global_on_same_target() {
+        let home = Path::new("/home/user");
+        let ws = Path::new("/home/user/project");
+        let merged = merge_mounts(
+            home,
+            ws,
+            vec![spec("/g/data", "/data"), spec("/g/other", "/other")],
+            vec![spec("/w/data", "/data")],
+        );
+        assert_eq!(
+            merged,
+            vec![spec("/w/data", "/data"), spec("/g/other", "/other")]
+        );
+    }
+
+    #[test]
+    fn merge_mounts_skips_workspace_mount_inside_workspace() {
+        let home = Path::new("/home/user");
+        let ws = Path::new("/home/user/project");
+        let merged = merge_mounts(
+            home,
+            ws,
+            vec![],
+            vec![spec("/w/x", "/home/user/project/x"), spec("/w/y", "/y")],
+        );
+        assert_eq!(merged, vec![spec("/w/y", "/y")]);
+    }
+
+    #[test]
+    fn merge_mounts_keeps_global_only_when_no_workspace_mounts() {
+        let home = Path::new("/home/user");
+        let ws = Path::new("/home/user/project");
+        let global = vec![spec("/g/a", "/a")];
+        assert_eq!(merge_mounts(home, ws, global.clone(), vec![]), global);
+    }
 }

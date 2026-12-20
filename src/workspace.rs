@@ -90,6 +90,34 @@ pub fn main_checkout(workspace: &Path) -> Option<PathBuf> {
 /// Bind mounts for the workspace and, for linked worktrees, the main checkout.
 /// Nested worktrees are already included in the main checkout mount.
 pub fn workspace_mount_args(workspace: &Path) -> Vec<String> {
+    let label = if preserves_host_path(workspace) {
+        "z"
+    } else {
+        "Z"
+    };
+    workspace_binds(workspace)
+        .into_iter()
+        .flat_map(|(root, target)| {
+            // These checkouts can be mounted by multiple concurrent sessions.
+            vec![
+                "-v".into(),
+                format!("{}:{}:{}", root.display(), target.display(), label),
+            ]
+        })
+        .collect()
+}
+
+/// Container paths the workspace (and, for linked worktrees, the main
+/// checkout) is bind-mounted at. User mounts must not land on or under these.
+pub fn workspace_mount_targets(workspace: &Path) -> Vec<PathBuf> {
+    workspace_binds(workspace)
+        .into_iter()
+        .map(|(_, target)| target)
+        .collect()
+}
+
+/// `(host, container)` pairs for the workspace bind mounts.
+fn workspace_binds(workspace: &Path) -> Vec<(PathBuf, PathBuf)> {
     let mut roots = vec![workspace.to_path_buf()];
     if let Some(main) = main_checkout(workspace) {
         if workspace.starts_with(&main) {
@@ -100,26 +128,13 @@ pub fn workspace_mount_args(workspace: &Path) -> Vec<String> {
     }
     roots
         .into_iter()
-        .flat_map(|root| {
+        .map(|root| {
             let target = if preserves_host_path(workspace) {
-                root.as_path()
+                root.clone()
             } else {
-                Path::new("/app")
+                PathBuf::from("/app")
             };
-            // These checkouts can be mounted by multiple concurrent sessions.
-            vec![
-                "-v".into(),
-                format!(
-                    "{}:{}:{}",
-                    root.display(),
-                    target.display(),
-                    if preserves_host_path(workspace) {
-                        "z"
-                    } else {
-                        "Z"
-                    }
-                ),
-            ]
+            (root, target)
         })
         .collect()
 }

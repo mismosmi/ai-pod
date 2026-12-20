@@ -13,6 +13,7 @@ use cli::{
     MountAction, ServicesAction,
 };
 use config::AppConfig;
+use mount_cli::MountScope;
 use runtime::ContainerRuntime;
 
 /// Validate a mask target: must be a single top-level directory name, not a
@@ -378,6 +379,34 @@ async fn launch_flow(cli: &Cli, rt: &ContainerRuntime) -> Result<()> {
     result
 }
 
+/// Runtime preference: --runtime flag > AI_POD_RUNTIME env > autodetect.
+fn runtime_preference(cli: &Cli) -> Option<crate::runtime::RuntimeKind> {
+    cli.runtime.or_else(|| {
+        std::env::var("AI_POD_RUNTIME")
+            .ok()
+            .and_then(|v| crate::runtime::RuntimeKind::from_value(&v))
+    })
+}
+
+/// After changing a Workspace Mount, tell the user a running container for
+/// that workspace keeps its old mounts. Best-effort: silent when no runtime
+/// is available.
+fn note_if_running(cli: &Cli, scope: &MountScope) {
+    let MountScope::Workspace(workspace) = scope else {
+        return;
+    };
+    let Ok(rt) = ContainerRuntime::detect(runtime_preference(cli), false) else {
+        return;
+    };
+    let prefix = workspace::container_prefix(workspace);
+    if container::containers_for_prefix(&rt, &prefix, true).is_ok_and(|c| !c.is_empty()) {
+        println!(
+            "{} a container is running for this workspace; the change applies on next launch.",
+            "Note:".yellow().bold()
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -438,12 +467,45 @@ async fn main() -> Result<()> {
         Some(Command::Mount { action }) => {
             let config = AppConfig::new()?;
             config.init()?;
+            let scope =
+                |workspace: bool, workdir: &Option<std::path::PathBuf>| -> Result<MountScope> {
+                    if !workspace {
+                        return Ok(MountScope::Global);
+                    }
+                    let ws = workdir.clone().or_else(|| cli.workdir.clone());
+                    Ok(MountScope::Workspace(resolve_workspace(&ws)?))
+                };
             match action {
-                MountAction::List => mount_cli::run_list(&config)?,
-                MountAction::Add { spec, writable, yes } => {
-                    mount_cli::run_add(&config, spec, *writable, *yes)?
+                MountAction::List { workspace, workdir } => {
+                    let ws = workdir.clone().or_else(|| cli.workdir.clone());
+                    let ws_scope = MountScope::Workspace(resolve_workspace(&ws)?);
+                    let scopes = if *workspace {
+                        vec![ws_scope]
+                    } else {
+                        vec![MountScope::Global, ws_scope]
+                    };
+                    mount_cli::run_list(&config, &scopes)?
                 }
-                MountAction::Remove { host } => mount_cli::run_remove(&config, host)?,
+                MountAction::Add {
+                    spec,
+                    writable,
+                    yes,
+                    workspace,
+                    workdir,
+                } => {
+                    let scope = scope(*workspace, workdir)?;
+                    mount_cli::run_add(&config, &scope, spec, *writable, *yes)?;
+                    note_if_running(&cli, &scope);
+                }
+                MountAction::Remove {
+                    host,
+                    workspace,
+                    workdir,
+                } => {
+                    let scope = scope(*workspace, workdir)?;
+                    mount_cli::run_remove(&config, &scope, host)?;
+                    note_if_running(&cli, &scope);
+                }
             }
             return Ok(());
         }
@@ -494,11 +556,7 @@ async fn main() -> Result<()> {
 
     // Resolve the runtime preference: --runtime flag > AI_POD_RUNTIME env >
     // autodetect (podman preferred, docker fallback).
-    let runtime_pref = cli.runtime.or_else(|| {
-        std::env::var("AI_POD_RUNTIME")
-            .ok()
-            .and_then(|v| crate::runtime::RuntimeKind::from_value(&v))
-    });
+    let runtime_pref = runtime_preference(&cli);
     let rt = ContainerRuntime::detect(runtime_pref, cli.dry_run)?;
 
     match &cli.command {
