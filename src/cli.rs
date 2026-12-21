@@ -154,7 +154,8 @@ pub enum Command {
         workdir: Option<PathBuf>,
     },
 
-    /// Manage host-path bind mounts applied to every ai-pod container.
+    /// Manage host-path bind mounts: global (every ai-pod container) or,
+    /// with `--workspace`, only this workspace's containers.
     Mount {
         #[command(subcommand)]
         action: MountAction,
@@ -296,9 +297,18 @@ pub enum EnvFilesAction {
 
 #[derive(Subcommand)]
 pub enum MountAction {
-    /// List configured global mounts
-    List,
-    /// Add a host path to the global mount list.
+    /// List global mounts and the current workspace's mounts
+    List {
+        /// Only list this workspace's mounts
+        #[arg(long)]
+        workspace: bool,
+        /// Workspace path (default: cwd). Unlike add/remove, does not
+        /// require --workspace.
+        #[arg(long)]
+        workdir: Option<PathBuf>,
+    },
+    /// Add a host path to the global mount list (or, with `--workspace`,
+    /// to this workspace's mount list).
     /// Spec is `host[:container]`; if container is omitted, the host
     /// path must be under $HOME and is mirrored under /home/ai-pod.
     Add {
@@ -311,11 +321,24 @@ pub enum MountAction {
         /// warn-list (credentials, system paths, ai-pod's own state, etc.).
         #[arg(long, short = 'y')]
         yes: bool,
+        /// Apply only to this workspace's containers. Overrides a global
+        /// mount with the same container path.
+        #[arg(long)]
+        workspace: bool,
+        /// Workspace path (default: cwd)
+        #[arg(long, requires = "workspace")]
+        workdir: Option<PathBuf>,
     },
     /// Remove a mount by host path (use the exact host path from `mount list`).
     Remove {
         /// Host path of the mount to remove
         host: String,
+        /// Remove from this workspace's mounts instead of the global list
+        #[arg(long)]
+        workspace: bool,
+        /// Workspace path (default: cwd)
+        #[arg(long, requires = "workspace")]
+        workdir: Option<PathBuf>,
     },
 }
 
@@ -382,6 +405,63 @@ mod tests {
             }
             _ => panic!("expected run command"),
         }
+    }
+
+    #[test]
+    fn mount_add_parses_workspace_scope() {
+        let cli = Cli::try_parse_from([
+            "ai-pod",
+            "mount",
+            "add",
+            "~/data:/data",
+            "--writable",
+            "--workspace",
+            "--workdir",
+            "/home/u/proj",
+        ])
+        .unwrap();
+        match cli.command.unwrap() {
+            Command::Mount {
+                action:
+                    MountAction::Add {
+                        spec,
+                        writable,
+                        yes,
+                        workspace,
+                        workdir,
+                    },
+            } => {
+                assert_eq!(spec, "~/data:/data");
+                assert!(writable && workspace && !yes);
+                assert_eq!(workdir, Some(PathBuf::from("/home/u/proj")));
+            }
+            _ => panic!("expected mount add"),
+        }
+    }
+
+    #[test]
+    fn mount_add_defaults_to_global_scope() {
+        let cli = Cli::try_parse_from(["ai-pod", "mount", "add", "~/x"]).unwrap();
+        match cli.command.unwrap() {
+            Command::Mount {
+                action:
+                    MountAction::Add {
+                        workspace, workdir, ..
+                    },
+            } => {
+                assert!(!workspace);
+                assert_eq!(workdir, None);
+            }
+            _ => panic!("expected mount add"),
+        }
+    }
+
+    #[test]
+    fn mount_workdir_requires_workspace_flag() {
+        assert!(Cli::try_parse_from(["ai-pod", "mount", "add", "~/x", "--workdir", "/p"]).is_err());
+        assert!(
+            Cli::try_parse_from(["ai-pod", "mount", "remove", "~/x", "--workdir", "/p"]).is_err()
+        );
     }
 
     #[test]
