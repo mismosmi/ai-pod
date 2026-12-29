@@ -1,12 +1,91 @@
-//! Host-side `ai-pod mount` subcommand: add, remove, list bind-mounts that
-//! are applied to every ai-pod container launch.
+//! Host-side `ai-pod mount` subcommand: add, remove, list bind-mounts.
+//!
+//! Two scopes share the same spec syntax and validation:
+//! - Global Mounts (`~/.ai-pod/config.json`) apply to every container.
+//! - Workspace Mounts (`~/.ai-pod/<hash>.json`, `--workspace`) apply only to
+//!   one workspace's containers.
 
 use anyhow::Result;
 use colored::Colorize;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::config::{AppConfig, GlobalConfig, MountSpec};
+use crate::server::lifecycle::ProjectState;
+
+/// Where a mount is stored and which containers it applies to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MountScope {
+    /// Every ai-pod container (`~/.ai-pod/config.json`).
+    Global,
+    /// Only containers for this workspace (`~/.ai-pod/<hash>.json`).
+    Workspace(PathBuf),
+}
+
+impl MountScope {
+    fn label(&self) -> &'static str {
+        match self {
+            MountScope::Global => "global",
+            MountScope::Workspace(_) => "workspace",
+        }
+    }
+
+    fn flag(&self) -> &'static str {
+        match self {
+            MountScope::Global => "",
+            MountScope::Workspace(_) => " --workspace",
+        }
+    }
+
+    fn project_state_path(config: &AppConfig, workspace: &Path) -> PathBuf {
+        config.project_state_file(&crate::workspace::workspace_hash(workspace))
+    }
+
+    pub fn load(&self, config: &AppConfig) -> Vec<MountSpec> {
+        match self {
+            MountScope::Global => GlobalConfig::load(config).mounts,
+            MountScope::Workspace(ws) => {
+                ProjectState::load(&Self::project_state_path(config, ws)).mounts
+            }
+        }
+    }
+
+    fn save(&self, config: &AppConfig, mounts: Vec<MountSpec>) -> Result<()> {
+        match self {
+            MountScope::Global => {
+                // Check before re-loading: a malformed file would otherwise
+                // print the loader's "ignoring malformed" warning a second time.
+                crate::config::ensure_replaceable::<GlobalConfig>(&GlobalConfig::path(config))?;
+                let mut gc = GlobalConfig::load(config);
+                gc.mounts = mounts;
+                gc.save(config)
+            }
+            MountScope::Workspace(ws) => {
+                let path = Self::project_state_path(config, ws);
+                crate::config::ensure_replaceable::<ProjectState>(&path)?;
+                let mut state = ProjectState::load(&path);
+                state.mounts = mounts;
+                state.save(&path)
+            }
+        }
+    }
+}
+
+/// Reject Workspace Mount targets on, under (which also covers masked
+/// directories) or above a workspace bind: see
+/// [`crate::workspace::overlapping_workspace_bind`].
+fn validate_workspace_target(workspace: &Path, target: &str) -> Result<()> {
+    let roots = crate::workspace::workspace_mount_targets(workspace);
+    if let Some(root) = crate::workspace::overlapping_workspace_bind(&roots, Path::new(target)) {
+        anyhow::bail!(
+            "Container target {} overlaps the workspace mount {} (on, inside or a parent \
+             of it); pick a path outside it",
+            target,
+            root.display()
+        );
+    }
+    Ok(())
+}
 
 const CONTAINER_HOME: &str = "/home/ai-pod";
 
@@ -396,21 +475,39 @@ fn prompt_risky_mount(spec: &MountSpec, target: &str) -> bool {
         .unwrap_or(false)
 }
 
-pub fn run_add(config: &AppConfig, spec_str: &str, writable: bool, assume_yes: bool) -> Result<()> {
-    run_add_with_confirm(config, spec_str, writable, assume_yes, prompt_risky_mount)
+pub fn run_add(
+    config: &AppConfig,
+    scope: &MountScope,
+    spec_str: &str,
+    writable: bool,
+    assume_yes: bool,
+) -> Result<bool> {
+    run_add_with_confirm(
+        config,
+        scope,
+        spec_str,
+        writable,
+        assume_yes,
+        prompt_risky_mount,
+    )
 }
 
 /// Core of [`run_add`], with the risky-mount confirmation injected so tests can
 /// drive the decision without touching `dialoguer` (which would block on a TTY).
+/// Returns whether the stored mounts changed.
 fn run_add_with_confirm(
     config: &AppConfig,
+    scope: &MountScope,
     spec_str: &str,
     writable: bool,
     assume_yes: bool,
     confirm: impl FnOnce(&MountSpec, &str) -> bool,
-) -> Result<()> {
+) -> Result<bool> {
     let spec = parse_spec(spec_str, writable, &config.home_dir)?;
     let target = crate::container::resolve_container_target(&spec, &config.home_dir)?;
+    if let MountScope::Workspace(ws) = scope {
+        validate_workspace_target(ws, &target)?;
+    }
 
     let warnings = warn_for_spec(&spec, &target, &config.home_dir);
     if !warnings.is_empty() {
@@ -426,24 +523,28 @@ fn run_add_with_confirm(
         }
     }
 
-    let mut gc = GlobalConfig::load(config);
+    let mut mounts = scope.load(config);
 
-    if let Some(existing) = gc.mounts.iter().find(|m| m.host == spec.host) {
+    if let Some(existing) = mounts.iter().find(|m| m.host == spec.host) {
         if existing.writable != spec.writable {
             anyhow::bail!(
-                "{} is already mounted as {}. Run `ai-pod mount remove {}` first, \
+                "{} is already mounted as {}. Run `ai-pod mount remove {}{}` first, \
                  then re-add{}.",
                 spec.host,
                 if existing.writable { "rw" } else { "ro" },
                 spec.host,
+                scope.flag(),
                 if spec.writable { " with --writable" } else { "" }
             );
         }
         println!("{} {}", "Already mounted:".yellow(), spec.host);
-        return Ok(());
+        return Ok(false);
     }
 
-    for existing in &gc.mounts {
+    // Only collisions within the same scope are rejected. A Workspace Mount
+    // may deliberately reuse a Global Mount's target: it overrides it at
+    // launch (see `container::launch::load_mounts`).
+    for existing in &mounts {
         let existing_target = match crate::container::resolve_container_target(
             existing,
             &config.home_dir,
@@ -451,64 +552,94 @@ fn run_add_with_confirm(
             Ok(t) => t,
             Err(_) => continue,
         };
-        if existing_target == target {
+        // Compared as paths so `/data` and `/data/` count as the same target.
+        if Path::new(&existing_target) == Path::new(&target) {
             anyhow::bail!(
                 "Container target {} is already used by mount {}; pick a different \
-                 container path with `ai-pod mount add {}:<other-path>`.",
+                 container path with `ai-pod mount add{} {}:<other-path>`.",
                 target,
                 existing.host,
+                scope.flag(),
                 spec.host
             );
         }
     }
 
-    gc.add(spec.clone());
-    gc.save(config)?;
+    mounts.push(spec.clone());
+    scope.save(config, mounts)?;
 
     println!(
-        "{} {} → {} ({})",
+        "{} {} → {} ({}, {})",
         "Mounted:".green().bold(),
         spec.host,
         target,
-        if spec.writable { "rw" } else { "ro" }
+        if spec.writable { "rw" } else { "ro" },
+        scope.label()
     );
 
     warn_if_unreadable(&spec);
-    Ok(())
+    Ok(true)
 }
 
-pub fn run_remove(config: &AppConfig, host: &str) -> Result<()> {
+/// Returns whether the stored mounts changed.
+pub fn run_remove(config: &AppConfig, scope: &MountScope, host: &str) -> Result<bool> {
     let normalized = normalize_host(host, &config.home_dir);
-    let mut gc = GlobalConfig::load(config);
-    if !gc.remove(&normalized) {
-        println!("{} {}", "Not mounted:".yellow(), normalized);
-        return Ok(());
+    let mut mounts = scope.load(config);
+    let before = mounts.len();
+    mounts.retain(|m| m.host != normalized);
+    if mounts.len() == before {
+        println!(
+            "{} {} ({})",
+            "Not mounted:".yellow(),
+            normalized,
+            scope.label()
+        );
+        return Ok(false);
     }
-    gc.save(config)?;
-    println!("{} {}", "Unmounted:".green().bold(), normalized);
-    Ok(())
+    scope.save(config, mounts)?;
+    println!(
+        "{} {} ({})",
+        "Unmounted:".green().bold(),
+        normalized,
+        scope.label()
+    );
+    Ok(true)
 }
 
-pub fn run_list(config: &AppConfig) -> Result<()> {
-    let gc = GlobalConfig::load(config);
-    if gc.mounts.is_empty() {
-        println!(
-            "{}",
-            "No global mounts configured. Use `ai-pod mount add <host>[:<container>]`."
-                .dimmed()
-        );
-        return Ok(());
-    }
-    for m in &gc.mounts {
-        let target = crate::container::resolve_container_target(m, &config.home_dir)
-            .unwrap_or_else(|_| "(invalid)".to_string());
-        let mode = if m.writable { "rw" } else { "ro" };
-        let exists = if Path::new(&m.host).symlink_metadata().is_ok() {
-            ""
-        } else {
-            "  (missing — will be skipped at launch)"
+/// List mounts for each given scope, one labeled section per scope.
+pub fn run_list(config: &AppConfig, scopes: &[MountScope]) -> Result<()> {
+    for (i, scope) in scopes.iter().enumerate() {
+        if i > 0 {
+            println!();
+        }
+        let heading = match scope {
+            MountScope::Global => "Global mounts (every workspace):".to_string(),
+            MountScope::Workspace(ws) => format!("Workspace mounts ({}):", ws.display()),
         };
-        println!("{:<50} → {:<40} [{}]{}", m.host, target, mode, exists);
+        println!("{}", heading.bold());
+        let mounts = scope.load(config);
+        if mounts.is_empty() {
+            println!(
+                "  {}",
+                format!(
+                    "none. Use `ai-pod mount add{} <host>[:<container>]`.",
+                    scope.flag()
+                )
+                .dimmed()
+            );
+            continue;
+        }
+        for m in &mounts {
+            let target = crate::container::resolve_container_target(m, &config.home_dir)
+                .unwrap_or_else(|_| "(invalid)".to_string());
+            let mode = if m.writable { "rw" } else { "ro" };
+            let exists = if Path::new(&m.host).symlink_metadata().is_ok() {
+                ""
+            } else {
+                "  (missing — will be skipped at launch)"
+            };
+            println!("  {:<48} → {:<40} [{}]{}", m.host, target, mode, exists);
+        }
     }
     Ok(())
 }
@@ -753,7 +884,7 @@ mod tests {
     fn run_add_rejects_no_container_outside_home() {
         let dir = TempDir::new().unwrap();
         let config = make_config(dir.path());
-        let err = run_add(&config, "/etc/foo", false, true).unwrap_err();
+        let err = run_add(&config, &MountScope::Global, "/etc/foo", false, true).unwrap_err();
         assert!(err.to_string().contains("outside $HOME"));
     }
 
@@ -763,7 +894,14 @@ mod tests {
         let config = make_config(dir.path());
         std::fs::create_dir_all(dir.path().join(".claude/skills")).unwrap();
 
-        run_add(&config, "~/.claude/skills", false, true).unwrap();
+        run_add(
+            &config,
+            &MountScope::Global,
+            "~/.claude/skills",
+            false,
+            true,
+        )
+        .unwrap();
         let gc = GlobalConfig::load(&config);
         assert_eq!(gc.mounts.len(), 1);
         assert_eq!(
@@ -773,6 +911,7 @@ mod tests {
 
         run_remove(
             &config,
+            &MountScope::Global,
             &dir.path().join(".claude/skills").display().to_string(),
         )
         .unwrap();
@@ -787,9 +926,16 @@ mod tests {
         let dir = TempDir::new().unwrap();
         let config = make_config(dir.path());
         std::fs::create_dir_all(dir.path().join(".claude/skills")).unwrap();
-        run_add(&config, "~/.claude/skills", false, true).unwrap();
+        run_add(
+            &config,
+            &MountScope::Global,
+            "~/.claude/skills",
+            false,
+            true,
+        )
+        .unwrap();
 
-        run_remove(&config, "~/.claude/skills/").unwrap();
+        run_remove(&config, &MountScope::Global, "~/.claude/skills/").unwrap();
         let gc = GlobalConfig::load(&config);
         assert!(gc.mounts.is_empty(), "remove should find the entry");
     }
@@ -800,8 +946,22 @@ mod tests {
         let config = make_config(dir.path());
         std::fs::create_dir_all(dir.path().join(".claude/skills")).unwrap();
 
-        run_add(&config, "~/.claude/skills", false, true).unwrap();
-        run_add(&config, "~/.claude/skills", false, true).unwrap();
+        run_add(
+            &config,
+            &MountScope::Global,
+            "~/.claude/skills",
+            false,
+            true,
+        )
+        .unwrap();
+        run_add(
+            &config,
+            &MountScope::Global,
+            "~/.claude/skills",
+            false,
+            true,
+        )
+        .unwrap();
         let gc = GlobalConfig::load(&config);
         assert_eq!(gc.mounts.len(), 1, "duplicate host should not be added");
         assert!(!gc.mounts[0].writable);
@@ -813,8 +973,16 @@ mod tests {
         let config = make_config(dir.path());
         std::fs::create_dir_all(dir.path().join(".claude/skills")).unwrap();
 
-        run_add(&config, "~/.claude/skills", false, true).unwrap();
-        let err = run_add(&config, "~/.claude/skills", true, true).unwrap_err();
+        run_add(
+            &config,
+            &MountScope::Global,
+            "~/.claude/skills",
+            false,
+            true,
+        )
+        .unwrap();
+        let err =
+            run_add(&config, &MountScope::Global, "~/.claude/skills", true, true).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("already mounted"), "got: {msg}");
         assert!(msg.contains("remove"), "should hint to remove first: {msg}");
@@ -982,9 +1150,14 @@ mod tests {
         let ssh = dir.path().join(".ssh");
         std::fs::create_dir_all(&ssh).unwrap();
 
-        let err = run_add_with_confirm(&config, &ssh.display().to_string(), false, false, |_, _| {
-            false
-        })
+        let err = run_add_with_confirm(
+            &config,
+            &MountScope::Global,
+            &ssh.display().to_string(),
+            false,
+            false,
+            |_, _| false,
+        )
         .unwrap_err();
         assert!(
             err.to_string().contains("cancelled"),
@@ -1004,8 +1177,15 @@ mod tests {
         let ssh = dir.path().join(".ssh");
         std::fs::create_dir_all(&ssh).unwrap();
 
-        run_add_with_confirm(&config, &ssh.display().to_string(), false, false, |_, _| true)
-            .unwrap();
+        run_add_with_confirm(
+            &config,
+            &MountScope::Global,
+            &ssh.display().to_string(),
+            false,
+            false,
+            |_, _| true,
+        )
+        .unwrap();
         let gc = GlobalConfig::load(&config);
         assert_eq!(gc.mounts.len(), 1, "confirmed risky mount must be stored");
     }
@@ -1017,7 +1197,14 @@ mod tests {
         let ssh = dir.path().join(".ssh");
         std::fs::create_dir_all(&ssh).unwrap();
 
-        run_add(&config, &ssh.display().to_string(), false, true).unwrap();
+        run_add(
+            &config,
+            &MountScope::Global,
+            &ssh.display().to_string(),
+            false,
+            true,
+        )
+        .unwrap();
         let gc = GlobalConfig::load(&config);
         assert_eq!(gc.mounts.len(), 1);
     }
@@ -1031,12 +1218,179 @@ mod tests {
         let a = dir.path().join("a").display().to_string();
         let b = dir.path().join("b").display().to_string();
 
-        run_add(&config, &format!("{}:/home/ai-pod/shared", a), false, true).unwrap();
-        let err = run_add(&config, &format!("{}:/home/ai-pod/shared", b), false, true).unwrap_err();
+        run_add(
+            &config,
+            &MountScope::Global,
+            &format!("{}:/home/ai-pod/shared", a),
+            false,
+            true,
+        )
+        .unwrap();
+        let err = run_add(
+            &config,
+            &MountScope::Global,
+            &format!("{}:/home/ai-pod/shared", b),
+            false,
+            true,
+        )
+        .unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("already used"), "got: {msg}");
 
         let gc = GlobalConfig::load(&config);
         assert_eq!(gc.mounts.len(), 1, "colliding mount should not be stored");
+    }
+
+    fn ws_scope(home: &Path) -> MountScope {
+        let ws = home.join("project");
+        std::fs::create_dir_all(&ws).unwrap();
+        MountScope::Workspace(ws)
+    }
+
+    #[test]
+    fn workspace_add_and_remove_round_trip_in_project_state() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let scope = ws_scope(dir.path());
+
+        run_add(&config, &scope, "~/data:/data", true, true).unwrap();
+        assert!(
+            GlobalConfig::load(&config).mounts.is_empty(),
+            "must not touch global"
+        );
+        let MountScope::Workspace(ws) = &scope else {
+            unreachable!()
+        };
+        let state =
+            ProjectState::load(&config.project_state_file(&crate::workspace::workspace_hash(ws)));
+        assert_eq!(state.mounts.len(), 1);
+        assert_eq!(state.mounts[0].container.as_deref(), Some("/data"));
+        assert!(state.mounts[0].writable);
+
+        run_remove(&config, &scope, "~/data").unwrap();
+        assert!(scope.load(&config).is_empty());
+    }
+
+    #[test]
+    fn workspace_add_preserves_other_project_state() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let scope = ws_scope(dir.path());
+        let MountScope::Workspace(ws) = &scope else {
+            unreachable!()
+        };
+        let path = config.project_state_file(&crate::workspace::workspace_hash(ws));
+        let mut state = ProjectState {
+            api_key: "k".into(),
+            ..Default::default()
+        };
+        state.add_masked("node_modules");
+        state.save(&path).unwrap();
+
+        run_add(&config, &scope, "~/data:/data", false, true).unwrap();
+        let state = ProjectState::load(&path);
+        assert_eq!(state.api_key, "k");
+        assert!(state.is_masked("node_modules"));
+        assert_eq!(state.mounts.len(), 1);
+    }
+
+    #[test]
+    fn workspace_add_rejects_target_inside_workspace() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        // Not under /tmp: that is a reserved container prefix and would mask
+        // the check under test.
+        let scope = MountScope::Workspace(PathBuf::from("/home/someone/project"));
+        let spec = "~/data:/home/someone/project/vendor";
+        let err = run_add(&config, &scope, spec, false, true).unwrap_err();
+        assert!(
+            err.to_string().contains("overlaps the workspace"),
+            "got: {err}"
+        );
+        assert!(scope.load(&config).is_empty());
+    }
+
+    #[test]
+    fn workspace_add_rejects_target_on_parent_of_workspace() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let scope = MountScope::Workspace(PathBuf::from("/home/someone/project"));
+        let err = run_add(&config, &scope, "~/data:/home/someone", false, true).unwrap_err();
+        assert!(
+            err.to_string().contains("overlaps the workspace"),
+            "got: {err}"
+        );
+        assert!(scope.load(&config).is_empty());
+    }
+
+    #[test]
+    fn add_rejects_colliding_target_differing_by_trailing_slash() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b")).unwrap();
+        let scope = ws_scope(dir.path());
+        run_add(&config, &scope, "~/a:/shared", false, true).unwrap();
+        let err = run_add(&config, &scope, "~/b:/shared/", false, true).unwrap_err();
+        assert!(err.to_string().contains("already used"), "got: {err}");
+    }
+
+    #[test]
+    fn add_and_remove_report_whether_anything_changed() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        let scope = ws_scope(dir.path());
+        assert!(run_add(&config, &scope, "~/a:/a", false, true).unwrap());
+        assert!(!run_add(&config, &scope, "~/a:/a", false, true).unwrap());
+        assert!(run_remove(&config, &scope, "~/a").unwrap());
+        assert!(!run_remove(&config, &scope, "~/a").unwrap());
+    }
+
+    #[test]
+    fn workspace_add_rejects_colliding_target_within_workspace() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b")).unwrap();
+        let scope = ws_scope(dir.path());
+        run_add(&config, &scope, "~/a:/shared", false, true).unwrap();
+        let err = run_add(&config, &scope, "~/b:/shared", false, true).unwrap_err();
+        assert!(err.to_string().contains("already used"), "got: {err}");
+        assert!(
+            err.to_string().contains("--workspace"),
+            "hint should keep scope: {err}"
+        );
+    }
+
+    #[test]
+    fn workspace_add_may_reuse_global_target() {
+        // Allowed by design: the Workspace Mount overrides the Global Mount
+        // at launch.
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("a")).unwrap();
+        std::fs::create_dir_all(dir.path().join("b")).unwrap();
+        run_add(&config, &MountScope::Global, "~/a:/shared", false, true).unwrap();
+        let scope = ws_scope(dir.path());
+        run_add(&config, &scope, "~/b:/shared", false, true).unwrap();
+        assert_eq!(GlobalConfig::load(&config).mounts.len(), 1);
+        assert_eq!(scope.load(&config).len(), 1);
+    }
+
+    #[test]
+    fn workspace_mounts_are_isolated_per_workspace() {
+        let dir = TempDir::new().unwrap();
+        let config = make_config(dir.path());
+        std::fs::create_dir_all(dir.path().join("data")).unwrap();
+        let a = MountScope::Workspace(dir.path().join("a"));
+        let b = MountScope::Workspace(dir.path().join("b"));
+        run_add(&config, &a, "~/data:/data", false, true).unwrap();
+        assert_eq!(a.load(&config).len(), 1);
+        assert!(b.load(&config).is_empty());
     }
 }

@@ -13,6 +13,7 @@ use cli::{
     MountAction, ServicesAction,
 };
 use config::AppConfig;
+use mount_cli::MountScope;
 use runtime::ContainerRuntime;
 
 /// Validate a mask target: must be a single top-level directory name, not a
@@ -378,6 +379,70 @@ async fn launch_flow(cli: &Cli, rt: &ContainerRuntime) -> Result<()> {
     result
 }
 
+/// Runtime preference: --runtime flag > AI_POD_RUNTIME env > autodetect.
+fn runtime_preference(cli: &Cli) -> Option<crate::runtime::RuntimeKind> {
+    cli.runtime.or_else(|| {
+        std::env::var("AI_POD_RUNTIME")
+            .ok()
+            .and_then(|v| crate::runtime::RuntimeKind::from_value(&v))
+    })
+}
+
+/// Scope for `mount add`/`mount remove`. `--workdir` (the subcommand's or the
+/// global one) only selects a workspace, so without `--workspace` it is an
+/// error rather than a silent change to the global list.
+fn mount_scope(
+    workspace: bool,
+    workdir: &Option<std::path::PathBuf>,
+    global_workdir: &Option<std::path::PathBuf>,
+) -> Result<MountScope> {
+    if !workspace {
+        if global_workdir.is_some() {
+            anyhow::bail!(
+                "--workdir selects a workspace; add --workspace to change that \
+                 workspace's mounts (global mounts apply to every workspace)"
+            );
+        }
+        return Ok(MountScope::Global);
+    }
+    let ws = workdir.clone().or_else(|| global_workdir.clone());
+    Ok(MountScope::Workspace(resolve_workspace(&ws)?))
+}
+
+/// Container-name prefix whose running containers keep their old mounts after
+/// a change in `scope`: this workspace's, or every ai-pod container.
+fn running_container_prefix(scope: &MountScope) -> String {
+    match scope {
+        MountScope::Global => "ai-pod".to_string(),
+        MountScope::Workspace(ws) => workspace::container_prefix(ws),
+    }
+}
+
+/// After a mount change, tell the user running containers keep their old
+/// mounts. Best-effort: silent when no runtime is available.
+fn note_if_running(cli: &Cli, scope: &MountScope) {
+    let Ok(rt) = ContainerRuntime::detect(runtime_preference(cli), false) else {
+        return;
+    };
+    let prefix = running_container_prefix(scope);
+    if container::containers_for_prefix(&rt, &prefix, true).is_ok_and(|c| !c.is_empty()) {
+        let which = match scope {
+            MountScope::Global => "ai-pod containers are",
+            MountScope::Workspace(_) => "a container is",
+        };
+        let whose = match scope {
+            MountScope::Global => "",
+            MountScope::Workspace(_) => " for this workspace",
+        };
+        println!(
+            "{} {} running{}; the change applies on next launch.",
+            "Note:".yellow().bold(),
+            which,
+            whose
+        );
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -439,11 +504,38 @@ async fn main() -> Result<()> {
             let config = AppConfig::new()?;
             config.init()?;
             match action {
-                MountAction::List => mount_cli::run_list(&config)?,
-                MountAction::Add { spec, writable, yes } => {
-                    mount_cli::run_add(&config, spec, *writable, *yes)?
+                MountAction::List { workspace, workdir } => {
+                    let ws = workdir.clone().or_else(|| cli.workdir.clone());
+                    let ws_scope = MountScope::Workspace(resolve_workspace(&ws)?);
+                    let scopes = if *workspace {
+                        vec![ws_scope]
+                    } else {
+                        vec![MountScope::Global, ws_scope]
+                    };
+                    mount_cli::run_list(&config, &scopes)?
                 }
-                MountAction::Remove { host } => mount_cli::run_remove(&config, host)?,
+                MountAction::Add {
+                    spec,
+                    writable,
+                    yes,
+                    workspace,
+                    workdir,
+                } => {
+                    let scope = mount_scope(*workspace, workdir, &cli.workdir)?;
+                    if mount_cli::run_add(&config, &scope, spec, *writable, *yes)? {
+                        note_if_running(&cli, &scope);
+                    }
+                }
+                MountAction::Remove {
+                    host,
+                    workspace,
+                    workdir,
+                } => {
+                    let scope = mount_scope(*workspace, workdir, &cli.workdir)?;
+                    if mount_cli::run_remove(&config, &scope, host)? {
+                        note_if_running(&cli, &scope);
+                    }
+                }
             }
             return Ok(());
         }
@@ -494,11 +586,7 @@ async fn main() -> Result<()> {
 
     // Resolve the runtime preference: --runtime flag > AI_POD_RUNTIME env >
     // autodetect (podman preferred, docker fallback).
-    let runtime_pref = cli.runtime.or_else(|| {
-        std::env::var("AI_POD_RUNTIME")
-            .ok()
-            .and_then(|v| crate::runtime::RuntimeKind::from_value(&v))
-    });
+    let runtime_pref = runtime_preference(&cli);
     let rt = ContainerRuntime::detect(runtime_pref, cli.dry_run)?;
 
     match &cli.command {
@@ -755,6 +843,56 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::validate_mask_dir;
+    use super::{MountScope, mount_scope, running_container_prefix};
+    use std::path::PathBuf;
+
+    #[test]
+    fn mount_scope_defaults_to_global() {
+        assert_eq!(
+            mount_scope(false, &None, &None).unwrap(),
+            MountScope::Global
+        );
+    }
+
+    #[test]
+    fn mount_scope_rejects_global_workdir_without_workspace() {
+        let err = mount_scope(false, &None, &Some(PathBuf::from("/"))).unwrap_err();
+        assert!(err.to_string().contains("--workspace"), "got: {err}");
+    }
+
+    #[test]
+    fn mount_scope_uses_global_workdir_with_workspace() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = dir.path().canonicalize().unwrap();
+        let scope = mount_scope(true, &None, &Some(dir.path().to_path_buf())).unwrap();
+        assert_eq!(scope, MountScope::Workspace(ws));
+    }
+
+    #[test]
+    fn mount_scope_prefers_subcommand_workdir() {
+        let a = tempfile::TempDir::new().unwrap();
+        let b = tempfile::TempDir::new().unwrap();
+        let scope = mount_scope(
+            true,
+            &Some(a.path().to_path_buf()),
+            &Some(b.path().to_path_buf()),
+        )
+        .unwrap();
+        assert_eq!(
+            scope,
+            MountScope::Workspace(a.path().canonicalize().unwrap())
+        );
+    }
+
+    #[test]
+    fn running_container_prefix_matches_scope() {
+        assert_eq!(running_container_prefix(&MountScope::Global), "ai-pod");
+        let ws = PathBuf::from("/home/u/proj");
+        assert_eq!(
+            running_container_prefix(&MountScope::Workspace(ws.clone())),
+            crate::workspace::container_prefix(&ws)
+        );
+    }
 
     #[test]
     fn accepts_typical_top_level_names() {

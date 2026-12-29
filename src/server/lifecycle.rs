@@ -50,17 +50,28 @@ pub struct ProjectState {
     /// unfiltered network access.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress: Option<crate::egress::EgressConfig>,
+    /// Workspace Mounts: host bind mounts applied only to this workspace's
+    /// containers (`ai-pod mount add --workspace`). Global Mounts live in
+    /// `~/.ai-pod/config.json`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub mounts: Vec<crate::config::MountSpec>,
 }
 
 impl ProjectState {
+    /// Returns default if missing or malformed (with a stderr warning in the
+    /// malformed case). [`Self::save`] refuses to overwrite a malformed file.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default()
+        let Ok(raw) = std::fs::read_to_string(path) else {
+            return Self::default();
+        };
+        serde_json::from_str(&raw).unwrap_or_else(|e| {
+            eprintln!("warning: ignoring malformed {}: {}", path.display(), e);
+            Self::default()
+        })
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        crate::config::ensure_replaceable::<Self>(path)?;
         let json = serde_json::to_string_pretty(self)?;
         // Atomic write via temp file with restrictive permissions (owner read/write only)
         let tmp = path.with_extension("tmp");
@@ -695,6 +706,29 @@ mod tests {
     }
 
     #[test]
+    fn project_state_save_refuses_to_overwrite_malformed_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.json");
+        std::fs::write(&path, "{ not json").unwrap();
+        let mut state = ProjectState::load(&path);
+        state.add_allowed("make");
+        let err = state.save(&path).unwrap_err();
+        assert!(err.to_string().contains("malformed"), "got: {err}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn project_state_save_overwrites_valid_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("test.json");
+        ProjectState::default().save(&path).unwrap();
+        let mut state = ProjectState::load(&path);
+        state.add_allowed("make");
+        state.save(&path).unwrap();
+        assert!(ProjectState::load(&path).is_allowed("make"));
+    }
+
+    #[test]
     fn project_state_default_has_no_api_key() {
         let state = ProjectState::default();
         assert!(state.api_key.is_empty());
@@ -715,6 +749,7 @@ mod tests {
             allowed_services: vec![],
             allowed_rebuilds: vec![],
             egress: None,
+            mounts: vec![],
         };
         state.save(&path).unwrap();
         let perms = std::fs::metadata(&path).unwrap().permissions();
@@ -752,6 +787,7 @@ mod tests {
             allowed_services: vec![],
             allowed_rebuilds: vec![],
             egress: None,
+            mounts: vec![],
         };
         state.save(&path).unwrap();
         let loaded = ProjectState::load(&path);
