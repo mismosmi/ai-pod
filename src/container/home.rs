@@ -386,7 +386,8 @@ fn prepare_home_volume(
         "set -eu\nai_pod_start_dir=$PWD\nai_pod_umask=$(umask)\numask 077\ncd \"$HOME\"\n"
             .to_string();
     if inject {
-        generate_runtime_settings(config)?;
+        let existing = read_home_file(rt, container, home, ".claude/settings.json", tmp.path())?;
+        generate_runtime_settings(config, existing.as_deref())?;
         home_write(
             &mut script,
             ".claude/settings.json",

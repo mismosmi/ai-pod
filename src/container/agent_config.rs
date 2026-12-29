@@ -3,14 +3,39 @@
 use crate::config::AppConfig;
 use anyhow::{Context, Result};
 
-pub(super) fn generate_runtime_settings(config: &AppConfig) -> Result<()> {
-    let mut settings: serde_json::Value = if config.claude_settings_path().exists() {
+/// Settings keys whose entries are unioned with the container's own, so
+/// plugins installed inside the container survive an ai-pod upgrade.
+const MERGED_SETTINGS_KEYS: [&str; 2] = ["enabledPlugins", "extraKnownMarketplaces"];
+
+/// Builds the container's `settings.json` from the host's, layered over the
+/// container's `existing` one: host keys win, except `MERGED_SETTINGS_KEYS`,
+/// whose entries are unioned (host wins per entry).
+pub(super) fn generate_runtime_settings(config: &AppConfig, existing: Option<&str>) -> Result<()> {
+    let host: serde_json::Value = if config.claude_settings_path().exists() {
         let raw = std::fs::read_to_string(config.claude_settings_path())
             .context("Failed to read settings.json")?;
         serde_json::from_str(&raw).unwrap_or_else(|_| serde_json::json!({}))
     } else {
         serde_json::json!({})
     };
+    let mut settings = existing
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let (Some(base), serde_json::Value::Object(host)) = (settings.as_object_mut(), host) {
+        for (key, value) in host {
+            match (base.get_mut(&key), value) {
+                (Some(serde_json::Value::Object(ours)), serde_json::Value::Object(theirs))
+                    if MERGED_SETTINGS_KEYS.contains(&key.as_str()) =>
+                {
+                    ours.extend(theirs);
+                }
+                (_, value) => {
+                    base.insert(key, value);
+                }
+            }
+        }
+    }
 
     let notify_curl = |msg: &str| {
         format!(
@@ -280,7 +305,7 @@ mod tests {
     fn runtime_settings_contains_stop_hook() {
         let dir = TempDir::new().unwrap();
         let config = make_test_config(&dir);
-        generate_runtime_settings(&config).unwrap();
+        generate_runtime_settings(&config, None).unwrap();
 
         let content = std::fs::read_to_string(&config.runtime_settings).unwrap();
         let json: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -296,7 +321,7 @@ mod tests {
     fn runtime_settings_stop_hook_uses_curl() {
         let dir = TempDir::new().unwrap();
         let config = make_test_config(&dir);
-        generate_runtime_settings(&config).unwrap();
+        generate_runtime_settings(&config, None).unwrap();
 
         let content = std::fs::read_to_string(&config.runtime_settings).unwrap();
         let json: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -310,7 +335,7 @@ mod tests {
     fn runtime_settings_contains_default_mode_bypass_permissions() {
         let dir = TempDir::new().unwrap();
         let config = make_test_config(&dir);
-        generate_runtime_settings(&config).unwrap();
+        generate_runtime_settings(&config, None).unwrap();
 
         let content = std::fs::read_to_string(&config.runtime_settings).unwrap();
         let json: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -321,7 +346,7 @@ mod tests {
     fn runtime_settings_does_not_contain_mcp_servers() {
         let dir = TempDir::new().unwrap();
         let config = make_test_config(&dir);
-        generate_runtime_settings(&config).unwrap();
+        generate_runtime_settings(&config, None).unwrap();
 
         let content = std::fs::read_to_string(&config.runtime_settings).unwrap();
         let json: serde_json::Value = serde_json::from_str(&content).unwrap();
@@ -342,12 +367,65 @@ mod tests {
         )
         .unwrap();
 
-        generate_runtime_settings(&config).unwrap();
+        generate_runtime_settings(&config, None).unwrap();
 
         let content = std::fs::read_to_string(&config.runtime_settings).unwrap();
         let json: serde_json::Value = serde_json::from_str(&content).unwrap();
         assert_eq!(json["theme"], "dark");
         assert_eq!(json["verbosity"], "verbose");
+    }
+
+    #[test]
+    fn runtime_settings_keeps_container_plugins() {
+        let dir = TempDir::new().unwrap();
+        let config = make_test_config(&dir);
+
+        std::fs::create_dir_all(config.home_dir.join(".claude")).unwrap();
+        let host = serde_json::json!({
+            "theme": "light",
+            "enabledPlugins": {"shared@m": false, "host@m": true},
+            "extraKnownMarketplaces": {"m": {"source": "host"}}
+        });
+        std::fs::write(
+            config.claude_settings_path(),
+            serde_json::to_string(&host).unwrap(),
+        )
+        .unwrap();
+        let container = serde_json::json!({
+            "theme": "dark",
+            "model": "opus",
+            "enabledPlugins": {"shared@m": true, "pod@n": true},
+            "extraKnownMarketplaces": {
+                "m": {"source": "pod"},
+                "n": {"source": "pod"}
+            }
+        });
+
+        generate_runtime_settings(&config, Some(&container.to_string())).unwrap();
+
+        let content = std::fs::read_to_string(&config.runtime_settings).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert_eq!(json["theme"], "light");
+        assert_eq!(json["model"], "opus");
+        assert_eq!(
+            json["enabledPlugins"],
+            serde_json::json!({"shared@m": false, "host@m": true, "pod@n": true})
+        );
+        assert_eq!(json["extraKnownMarketplaces"]["m"]["source"], "host");
+        assert_eq!(json["extraKnownMarketplaces"]["n"]["source"], "pod");
+        assert!(json["hooks"]["Stop"].is_array());
+        assert_eq!(json["permissions"]["defaultMode"], "bypassPermissions");
+    }
+
+    #[test]
+    fn runtime_settings_ignores_malformed_container_settings() {
+        let dir = TempDir::new().unwrap();
+        let config = make_test_config(&dir);
+        generate_runtime_settings(&config, Some("{not json")).unwrap();
+
+        let content = std::fs::read_to_string(&config.runtime_settings).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&content).unwrap();
+        assert!(json["hooks"]["Stop"].is_array());
     }
 
     #[test]
