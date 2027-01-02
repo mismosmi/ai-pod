@@ -277,7 +277,9 @@ pub async fn run_host_command(
             let state_file = state.config_dir.join(format!("{}.json", hash));
             let mut ps = ProjectState::load(&state_file);
             ps.add_allowed(command);
-            let _ = ps.save(&state_file);
+            if let Err(e) = ps.save(&state_file) {
+                eprintln!("warning: approval not persisted: {:#}", e);
+            }
             ApprovalOutcome::AlwaysAllow
         }
         CheckResult::Denied(reason) => ApprovalOutcome::Denied(reason),
@@ -333,7 +335,9 @@ pub async fn run_service_request(
         ApprovalDecision::AlwaysAllow => {
             let mut ps = ProjectState::load(&state_file);
             ps.add_allowed_service(&key);
-            let _ = ps.save(&state_file);
+            if let Err(e) = ps.save(&state_file) {
+                eprintln!("warning: approval not persisted: {:#}", e);
+            }
             ApprovalOutcome::AlwaysAllow
         }
         ApprovalDecision::Deny(reason) => ApprovalOutcome::Denied(reason),
@@ -380,7 +384,9 @@ pub async fn run_rebuild_request(
         ApprovalDecision::AlwaysAllow => {
             let mut ps = ProjectState::load(&state_file);
             ps.add_allowed_rebuild(&key);
-            let _ = ps.save(&state_file);
+            if let Err(e) = ps.save(&state_file) {
+                eprintln!("warning: approval not persisted: {:#}", e);
+            }
             ApprovalOutcome::AlwaysAllow
         }
         ApprovalDecision::Deny(reason) => ApprovalOutcome::Denied(reason),
